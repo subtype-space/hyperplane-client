@@ -62,6 +62,16 @@ The options are `--server-url`, `--client-id`, `--heartbeat-interval`, `--docker
 
 `hpc setup` runs as root. It only writes the settings and controls the service. The client itself pairs and sends heartbeats as a non-root service.
 
+### Status
+
+```
+sudo hpc status
+```
+
+`hpc status` shows the service's state and restart count, the binary version, the settings, Docker access, whether the client is paired, and the last heartbeat change. It changes nothing. If the service runs an older binary than the installed one, it says so. If the service is not running, it shows the last log lines, which give the reason. Without `sudo`, it cannot read the settings or the token, and it says so.
+
+`hpc` without a command does not show the service. It starts another client in the foreground. An unknown command, for example `hpc stats`, is an error.
+
 ### Upgrade and removal
 
 - An upgrade restarts a running client on the new binary. Settings and pairing stay.

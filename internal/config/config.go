@@ -62,6 +62,10 @@ func Load() Config {
 		"skip TLS certificate checks, for testing only, like curl -k (env HYPERPLANE_INSECURE=true)")
 
 	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unknown command %q. Commands: setup, status. See hpc -h\n", flag.Arg(0))
+		os.Exit(2)
+	}
 
 	// The token is only ever sent over https, even with --insecure, which
 	// skips the certificate check but never allows plaintext.

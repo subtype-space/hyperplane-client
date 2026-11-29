@@ -67,6 +67,9 @@ func (c *Client) Run(ctx context.Context) error {
 // error, and recovery.
 func (c *Client) beat(ctx context.Context) {
 	if err := c.heartbeat(ctx); err != nil {
+		if ctx.Err() != nil {
+			return // shutting down, not a failure
+		}
 		if msg := err.Error(); msg != c.lastBeatErr {
 			slog.Error("heartbeat failed", "error", err)
 			c.lastBeatErr = msg

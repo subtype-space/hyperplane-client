@@ -21,6 +21,13 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "status" {
+		if err := setup.Status(Version); err != nil {
+			fmt.Fprintln(os.Stderr, "hpc status:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "setup" {
 		if err := setup.Run(os.Args[2:]); err != nil {
 			if err != flag.ErrHelp {
@@ -47,7 +54,7 @@ func main() {
 	if invocationID := os.Getenv("INVOCATION_ID"); invocationID != "" {
 		slog.Info("running under systemd supervision", "invocation_id", invocationID)
 	} else {
-		slog.Warn("warning: client not running under systemd - this is fine for debugging purposes")
+		slog.Warn("not running under systemd: this is a separate client in the foreground, and the service is not affected. To see the service: hpc status")
 	}
 
 	token, err := auth.Token(cfg)
@@ -72,6 +79,9 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage: hpc [options]
        sudo hpc setup [options] SERVER_URL   (configure the packaged service, see hpc setup -h)
+       hpc status                            (the service's state, settings and last heartbeat; sudo shows all)
+
+Without a command, hpc runs a client in the foreground. The service runs the same way under systemd.
 
 hyperplane-client (hpc) reports this machine to the hyperplane control plane. Every heartbeat it sends
 CPU, memory and disk usage, and the Docker container list if a Docker socket is readable.
