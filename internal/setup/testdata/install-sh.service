@@ -1,0 +1,30 @@
+[Unit]
+Description=hyperplane-client (hpc)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hpc
+Restart=on-failure
+RestartSec=5s
+
+# Configuration is sourced from environment variables (see internal/config);
+# CLI flags passed via ExecStart take precedence over these if both are set.
+EnvironmentFile=-/etc/hyperplane-client/env
+StateDirectory=hyperplane-client
+
+# Not root: systemd makes a throwaway user for each start, and no account
+# is created. The docker group is for the container list, and install.sh
+# drops it when the machine has none. That group is root-equivalent: hpc
+# only reads, but that limit is in its code. A socket proxy outside hpc
+# would be the way to enforce it.
+DynamicUser=yes
+SupplementaryGroups=docker
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

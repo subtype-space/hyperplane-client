@@ -1,0 +1,20 @@
+# make packages builds this for each ARCH. PKGVER is the tag without the "v".
+name: hyperplane-client
+arch: ${ARCH}
+platform: linux
+version: ${PKGVER}
+maintainer: subtype-space
+description: Reports this machine's CPU, memory, disk and Docker containers to hyperplane.
+homepage: https://github.com/subtype-space/hyperplane-client
+license: Apache-2.0
+contents:
+  - src: LICENSE
+    dst: /usr/share/doc/hyperplane-client/LICENSE
+  - src: bin/hpc # the Makefile copies bin/hpc-linux-$ARCH here
+    dst: /usr/bin/hpc
+  - src: deploy/systemd/hyperplane-client.service
+    dst: /usr/lib/systemd/system/hyperplane-client.service
+scripts:
+  postinstall: deploy/package/postinstall.sh
+  preremove: deploy/package/preremove.sh
+  postremove: deploy/package/postremove.sh

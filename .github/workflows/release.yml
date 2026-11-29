@@ -1,0 +1,32 @@
+# Push a tag (git tag v0.1.0 && git push origin v0.1.0) to publish a release
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write # keyless signing: Sigstore certifies this workflow's identity
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: make packages VERSION=${{ github.ref_name }}
+      - uses: sigstore/cosign-installer@v3
+      - run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      # The same check the README gives users. A bad signature stops the release here.
+      - run: |
+          cosign verify-blob dist/SHA256SUMS --bundle dist/SHA256SUMS.sigstore.json \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${{ github.workflow_ref }}"
+          cd dist && sha256sum -c SHA256SUMS
+      - run: gh release create ${{ github.ref_name }} dist/* --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
