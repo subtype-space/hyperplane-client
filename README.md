@@ -3,6 +3,26 @@ Client for hyperplane
 
 ## Install
 
+### With the install script
+
+Download the script, read it if you want to, and run it with your hyperplane URL:
+
+```
+curl -fsSLO https://raw.githubusercontent.com/subtype-space/hyperplane-client/main/install.sh
+less install.sh
+sudo bash install.sh https://hyperplane.example.com
+```
+
+The script does the manual steps below for you, with the latest release:
+
+- With `apt-get` it installs the `.deb`, and with `dnf` the `.rpm`. Otherwise, or with `--binary`, it installs the standalone binary and the unit to the same paths as the package. Nothing tracks those two files, so to remove them, delete `/usr/bin/hpc` and `/usr/lib/systemd/system/hyperplane-client.service`.
+- It checks the download against `SHA256SUMS`. If `cosign` is installed, it also verifies the signature (see [Verify a download](#verify-a-download)).
+- It runs `hpc setup` with the options you give, so it takes the same options. Run it again to upgrade. It keeps your settings and the pairing.
+
+The script runs as root, so run it from the downloaded file, not piped from `curl` into a shell. Then you run the same file that you can read.
+
+### Manually
+
 1. **Choose a package.** Use `.deb` on Debian and Ubuntu, and `.rpm` on Fedora, RHEL and Rocky. Use `amd64` / `x86_64` for Intel and AMD machines, and `arm64` / `aarch64` for ARM machines (`uname -m` shows which).
 2. **Download it** from the [latest release](https://github.com/subtype-space/hyperplane-client/releases/latest). Before you install it, [verify the download](#verify-a-download).
 3. **Install it:**
@@ -93,7 +113,9 @@ The version comes from the latest git tag. With no tag, it is `0.0.0~<commit>`.
 
 ### Standalone binary
 
-Each release also has the binary alone (`hpc-linux-amd64`, `hpc-linux-arm64`), and `make linux` builds them in `bin/`. Use it to test, or on a machine where you cannot install a package:
+Each release also has the binary alone (`hpc-linux-amd64`, `hpc-linux-arm64`) and the unit (`hyperplane-client.service`). `make linux` builds the binaries in `bin/`. On a machine with systemd but no `apt-get` or `dnf`, the [install script](#with-the-install-script) installs both and runs `hpc setup`.
+
+To run the binary without a service, for example to test it:
 
 ```
 chmod +x hpc-linux-amd64
@@ -108,15 +130,15 @@ Limits of the binary alone:
 - It sends the container list only if your user can read the Docker socket.
 - Nothing upgrades or removes it.
 
-### Move from install.sh
+### Move from the old install.sh
 
-`install.sh` is retired. It installed `/usr/local/bin/hpc` and `/etc/systemd/system/hyperplane-client.service`, which come before the package's binary and unit. To move to the package, install the package, then run:
+Before v0.1.0, `install.sh` installed `/usr/local/bin/hpc` and `/etc/systemd/system/hyperplane-client.service`, which come before the package's binary and unit. To move to the package, run the [install script](#with-the-install-script) again with no options. Or install the package by hand, then run:
 
 ```
 sudo /usr/bin/hpc setup
 ```
 
-Use the full path, because `/usr/local/bin/hpc` comes first in `PATH`. `hpc setup` removes the old unit, binary and `rootless-docker.conf` override only if they are exactly as `install.sh` wrote them. The env file and the pairing token stay.
+Use the full path, because `/usr/local/bin/hpc` comes first in `PATH`. The install script does this for you. `hpc setup` removes the old unit, binary and `rootless-docker.conf` override only if they are exactly as `install.sh` wrote them. The env file and the pairing token stay.
 
 If you changed one of those files, `hpc setup` stops before it changes anything and tells you what to do: move your changes into an override (`sudo systemctl edit hyperplane-client`), remove the old file, and run `hpc setup` again.
 
