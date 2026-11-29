@@ -8,8 +8,8 @@ Client for hyperplane
 3. **Install it:**
 
    ```
-   sudo apt install ./hyperplane-client_0.3.0_amd64.deb      # Debian, Ubuntu
-   sudo dnf install ./hyperplane-client-0.3.0-1.x86_64.rpm   # Fedora, RHEL, Rocky
+   sudo apt install ./hyperplane-client_0.1.0_amd64.deb      # Debian, Ubuntu
+   sudo dnf install ./hyperplane-client-0.1.0-1.x86_64.rpm   # Fedora, RHEL, Rocky
    ```
 
 4. **Set it up** with your hyperplane URL:
@@ -61,7 +61,7 @@ Each release has a `SHA256SUMS` file for all its files, and a signature for that
 - **Signature:** this shows that `SHA256SUMS` comes from this repository's release workflow. Then the checksum shows that your file is the one in that list. You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
 
   ```
-  VERSION=v0.3.0
+  VERSION=v0.1.0
   cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
     --certificate-identity "https://github.com/subtype-space/hyperplane-client/.github/workflows/release.yml@refs/tags/$VERSION"
