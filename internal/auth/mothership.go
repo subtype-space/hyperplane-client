@@ -40,13 +40,13 @@ var httpClient = &http.Client{Timeout: 10 * time.Second, CheckRedirect: config.N
 // The saved file wins because rotation keeps it current.
 func Token(cfg config.Config) (string, error) {
 	b, err := os.ReadFile(cfg.TokenFile)
-	if err == nil {
+	if t := strings.TrimSpace(string(b)); err == nil && t != "" {
 		fmt.Println("Existing pairing configuration found")
-		return strings.TrimSpace(string(b)), nil
+		return t, nil
 	}
-	// Only a missing file means "not paired". Pairing again after, for
-	// example, a permission error would orphan the existing pairing.
-	if !errors.Is(err, fs.ErrNotExist) {
+	// Only a missing or empty file means "not paired". Pairing again after,
+	// for example, a permission error would orphan the existing pairing.
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("reading token file: %w", err)
 	}
 	if cfg.AuthToken != "" {

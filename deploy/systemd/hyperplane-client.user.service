@@ -1,0 +1,19 @@
+# A user install: install.sh, run without sudo, puts this in
+# ~/.config/systemd/user/hyperplane-client.service and the binary in
+# ~/.local/bin/hpc. hpc runs as that user, with that user's permissions.
+# It starts at login. To start it at boot: loginctl enable-linger USER
+[Unit]
+Description=hyperplane-client (hpc), as this user
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/hpc
+Restart=on-failure
+RestartSec=5s
+EnvironmentFile=-%h/.config/hyperplane-client/env
+# ~/.local/state/hyperplane-client, for the token
+StateDirectory=hyperplane-client
+
+[Install]
+WantedBy=default.target

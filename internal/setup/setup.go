@@ -1,6 +1,7 @@
-// Package setup is "hpc setup": it writes the settings and the systemd
-// override, moves an install.sh installation over to the package, and
-// (re)starts the service. It runs as root. The service itself does not.
+// Package setup is "hpc setup": it writes the settings, and the systemd
+// override for Docker access, and (re)starts the service. As root it sets
+// up the system service, and moves an install.sh installation over to the
+// package. As a user it sets up that user's service (a user install).
 package setup
 
 import (
@@ -12,9 +13,11 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -26,14 +29,14 @@ import (
 
 const (
 	unit      = "hyperplane-client"
-	envFile   = "/etc/hyperplane-client/env"
 	dropinDir = "/etc/systemd/system/hyperplane-client.service.d"
 	override  = dropinDir + "/setup.conf"
 	oldDropin = dropinDir + "/rootless-docker.conf"
 	oldUnit   = "/etc/systemd/system/hyperplane-client.service"
-	tokenFile = "/var/lib/hyperplane-client/token"
-	// Installed by the package, not by hpc setup
-	packagedUnit = "/usr/lib/systemd/system/hyperplane-client.service"
+	dockerKey = "HYPERPLANE_DOCKER"
+	socketKey = "HYPERPLANE_DOCKER_SOCKET"
+	// The packages default socket, and the group that can open it
+	rootfulSocket = "/var/run/docker.sock"
 )
 
 // Flag name -> env file key
@@ -41,9 +44,62 @@ var keys = map[string]string{
 	"server-url":         "HYPERPLANE_SERVER_URL",
 	"client-id":          "HYPERPLANE_CLIENT_ID",
 	"heartbeat-interval": "HYPERPLANE_HEARTBEAT_INTERVAL",
-	"docker-socket":      "HYPERPLANE_DOCKER_SOCKET",
+	"docker":             dockerKey,
+	"docker-socket":      socketKey,
 	"ssl-cert-file":      "SSL_CERT_FILE",
 	"insecure":           "HYPERPLANE_INSECURE",
+}
+
+// where is the service setup configures: the system service (as root), or
+// the user service of the user who runs it (a user install).
+type where struct {
+	user                 bool
+	env, token, unitFile string
+}
+
+var system = where{
+	env:      "/etc/hyperplane-client/env",
+	token:    "/var/lib/hyperplane-client/token",
+	unitFile: "/usr/lib/systemd/system/hyperplane-client.service", // installed by the package
+}
+
+func here() (where, error) {
+	if os.Geteuid() == 0 {
+		return system, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return where{}, err
+	}
+	// The same paths as %h/... in the user unit
+	return where{
+		user:     true,
+		env:      home + "/.config/hyperplane-client/env",
+		token:    home + "/.local/state/hyperplane-client/token",
+		unitFile: home + "/.config/systemd/user/hyperplane-client.service", // installed by install.sh
+	}, nil
+}
+
+func (w where) systemctl(args ...string) *exec.Cmd {
+	if w.user {
+		args = append([]string{"--user"}, args...)
+	}
+	return exec.Command("systemctl", args...)
+}
+
+func (w where) logs() string {
+	if w.user {
+		return "journalctl --user -u " + unit
+	}
+	return "journalctl -u " + unit
+}
+
+func (w where) journal(args ...string) *exec.Cmd {
+	args = append([]string{"-u", unit, "-o", "cat", "--no-pager"}, args...)
+	if w.user {
+		args = append([]string{"--user"}, args...)
+	}
+	return exec.Command("journalctl", args...)
 }
 
 func Run(args []string) error {
@@ -51,62 +107,239 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if os.Geteuid() != 0 {
-		return errors.New("hpc setup changes system files. Run it with sudo")
+	w, err := here()
+	if err != nil {
+		return err
 	}
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return errors.New("systemd not found. Without it, run hpc directly: hpc --server-url URL")
 	}
 
 	// Everything is checked before any file changes.
-	if _, err := os.Stat(packagedUnit); err != nil {
+	if _, err := os.Stat(w.unitFile); err != nil {
+		if w.user {
+			return fmt.Errorf("%s is missing. As a user, hpc setup configures the user service that install.sh installs.\n"+
+				"Run install.sh without sudo first. For the system service, run: sudo hpc setup", w.unitFile)
+		}
 		return fmt.Errorf("%s is missing. hpc setup configures the service that the hyperplane-client package installs.\n"+
-			"Install the package first, or run hpc in the foreground: hpc --server-url URL", packagedUnit)
+			"Install the package first, or run hpc in the foreground: hpc --server-url URL", w.unitFile)
 	}
-	lines, err := readLines(envFile)
+	if err := otherService(w); err != nil {
+		return err
+	}
+	lines, err := readLines(w.env)
 	if err != nil {
 		return err
 	}
+	if err := keepDocker(w, parseEnv(lines), changes); err != nil {
+		return err
+	}
 	lines = merge(lines, changes)
-	if err := checkLines(lines); err != nil {
+	if err := checkLines(w.env, lines); err != nil {
 		return err
 	}
 	env := parseEnv(lines)
 	if err := validate(env); err != nil {
 		return err
 	}
-	ovr, err := overrideFor(env["HYPERPLANE_DOCKER_SOCKET"])
-	if err != nil {
-		return err
+	ovr := ""
+	if env[dockerKey] == "true" {
+		if ovr, err = checkDocker(w, orDefault(env[socketKey], rootfulSocket)); err != nil {
+			return err
+		}
 	}
-	old, err := oldFiles()
-	if err != nil {
-		return err
+	var old []string
+	if !w.user {
+		if old, err = oldFiles(); err != nil {
+			return err
+		}
 	}
 
 	if err := removeOld(old); err != nil {
 		return err
 	}
 	if len(changes) > 0 {
-		if err := writeFile(envFile, strings.Join(lines, "\n")+"\n", 0o600); err != nil {
+		if err := writeFile(w.env, strings.Join(lines, "\n")+"\n", 0o600); err != nil {
 			return err
 		}
-		fmt.Println("Wrote", envFile)
+		fmt.Println("Wrote", w.env)
 	}
-	if err := writeOverride(ovr); err != nil {
-		return err
-	}
-	if err := placeState(!strings.Contains(ovr, "DynamicUser=no")); err != nil {
-		return err
+	if !w.user {
+		if err := writeOverride(ovr); err != nil {
+			return err
+		}
+		if err := placeState(); err != nil {
+			return err
+		}
 	}
 
 	started := time.Now().Format("2006-01-02 15:04:05")
 	for _, c := range [][]string{{"daemon-reload"}, {"enable", unit}, {"restart", unit}} {
-		if out, err := exec.Command("systemctl", c...).CombinedOutput(); err != nil {
+		if out, err := w.systemctl(c...).CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s: %v\n%s", strings.Join(c, " "), err, out)
 		}
 	}
-	return showPairing(started)
+	if w.user {
+		lingerNote()
+	}
+	return showPairing(w, started)
+}
+
+// otherService stops setup if the other kind of service is set up too,
+// so that two clients never report the same machine.
+func otherService(w where) error {
+	if w.user {
+		if exec.Command("systemctl", "is-enabled", "--quiet", unit).Run() != nil &&
+			exec.Command("systemctl", "is-active", "--quiet", unit).Run() != nil {
+			return nil
+		}
+		u, err := user.Current()
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("the system service %s is set up on this machine. With this user install too, two clients would report it.\n%s",
+			unit, moveCommands(w, u.Uid, u.Gid))
+	}
+	links, _ := filepath.Glob("/home/*/.config/systemd/user/*.wants/" + unit + ".service")
+	if len(links) > 0 {
+		return fmt.Errorf("a user install of %s is enabled (%s). With the system service too, two clients would report this machine.\n"+
+			"Remove it first, as that user: systemctl --user disable --now %s", unit, links[0], unit)
+	}
+	return nil
+}
+
+// moveCommands are the steps from the system service to a user install.
+// Each indented line can be pasted into a shell as it is.
+func moveCommands(w where, uid, gid string) string {
+	m := "Move it to this user install first:\n  sudo systemctl disable --now " + unit + "\n"
+	if !paired(w.token) {
+		// install, not a redirect: if sudo fails, no token file (an empty one would count as paired).
+		// The directory belongs to this user, so the user service can use it.
+		m += "To keep the pairing, copy its token (skip this if the service was never paired):\n" +
+			"  mkdir -p " + shellQuote(filepath.Dir(w.token)) + "\n" +
+			"  sudo install -m 600 -o " + uid + " -g " + gid + " " + shellQuote(system.token) + " " + shellQuote(w.token) + "\n"
+	}
+	return m + "Then run this again."
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// keepDocker keeps Docker access for a system service set up before
+// --docker existed, when access came with the docker group. A service that
+// runs as a user for rootless Docker must move to a user install.
+func keepDocker(w where, env, changes map[string]string) error {
+	if w.user {
+		// A user install reads the user's own rootless socket by default
+		if changes[dockerKey] == "true" && env[socketKey] == "" && changes[socketKey] == "" {
+			changes[socketKey] = fmt.Sprintf("/run/user/%d/docker.sock", os.Getuid())
+		}
+		return nil
+	}
+	_, given := changes[dockerKey]
+	for _, p := range []string{override, oldDropin} {
+		b, _ := os.ReadFile(p)
+		if m := regexp.MustCompile(`(?m)^User=(\S+)$`).FindSubmatch(b); m != nil && !(given && changes[dockerKey] == "") {
+			return fmt.Errorf(`the service runs as %[1]s for rootless Docker. hpc setup no longer does that. A user install runs as %[1]s instead.
+To move to a user install (the pairing is kept), run as %[1]s, without sudo:
+  curl -fsSLO https://raw.githubusercontent.com/subtype-space/hyperplane-client/main/install.sh
+  bash install.sh --docker SERVER_URL
+It tells you how to stop this system service first.
+To keep the system service without Docker instead: sudo hpc setup --docker=false`, m[1])
+		}
+	}
+	if given || env[dockerKey] != "" {
+		return nil
+	}
+	for _, p := range []string{override, oldUnit} {
+		if b, _ := os.ReadFile(p); regexp.MustCompile(`(?m)^SupplementaryGroups=docker$`).Match(b) {
+			changes[dockerKey] = "true"
+			fmt.Println("Docker access is kept. It is now the setting", dockerKey+"=true in", w.env)
+			break
+		}
+	}
+	return nil
+}
+
+// checkDocker checks the socket for --docker. It returns the override that
+// gives a system service access. Docker that is not running yet is a note,
+// not an error: hpc sends host metrics until Docker starts.
+func checkDocker(w where, socket string) (string, error) {
+	notRunning := func() (string, error) {
+		fmt.Printf("Note: Docker is not running yet (nothing at %s). hpc sends host metrics only until it is.\n", socket)
+		return "", nil
+	}
+	if w.user {
+		// hpc runs as this user, so this is exactly what hpc can open
+		c, err := net.DialTimeout("unix", socket, 2*time.Second)
+		switch {
+		case err == nil:
+			c.Close()
+			fmt.Println("Docker:", socket, "can be read")
+			return "", nil
+		case errors.Is(err, fs.ErrPermission):
+			return "", fmt.Errorf("you cannot open %s, and hpc runs with your permissions.\n"+
+				"Use a socket you can open (--docker-socket), or join the group that owns it", socket)
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ECONNREFUSED):
+			return notRunning()
+		default:
+			return "", fmt.Errorf("docker socket %s: %w", socket, err)
+		}
+	}
+
+	// The service does not see every path: home directories are hidden from
+	// it (ProtectHome), and parent directories can block it. So setup only
+	// sets up the standard socket, which it can check.
+	if socket != rootfulSocket && socket != "/run/docker.sock" {
+		fmt.Printf("Note: hpc setup gives the system service access only to %s. For %s, give it access yourself\n"+
+			"in another file in %s. Until then, hpc sends host metrics only.\n", rootfulSocket, socket, dropinDir)
+		return "", nil
+	}
+	out, err := exec.Command("getent", "group", "docker").Output()
+	f := strings.Split(strings.TrimSpace(string(out)), ":")
+	if err != nil || len(f) < 3 {
+		// systemd refuses a group that does not exist, so no override yet
+		fmt.Println("Note: there is no docker group, so Docker is not installed. hpc sends host metrics only.\n" +
+			"After you install Docker, run sudo hpc setup again.")
+		return "", nil
+	}
+	fi, err := os.Stat(socket)
+	if errors.Is(err, fs.ErrNotExist) {
+		_, err := notRunning()
+		return groupOverride, err
+	}
+	if err != nil {
+		return "", err
+	}
+	st, _ := fi.Sys().(*syscall.Stat_t)
+	if fi.Mode()&fs.ModeSocket == 0 || st == nil || fmt.Sprint(st.Gid) != f[2] || fi.Mode().Perm()&0o060 != 0o060 {
+		return "", fmt.Errorf("the docker group cannot open %s (mode %v, group id %v). --docker gives the service the docker group,\n"+
+			"which opens Docker's standard socket. Check that Docker is set up as usual", socket, fi.Mode(), st.Gid)
+	}
+	if c, err := net.DialTimeout("unix", socket, 2*time.Second); err != nil {
+		_, _ = notRunning() // a socket file can stay after Docker stops
+	} else {
+		c.Close()
+	}
+	fmt.Println("Docker: the service gets the docker group for", socket)
+	return groupOverride, nil
+}
+
+const groupOverride = "# Written by hpc setup. Run hpc setup again instead of editing this file.\n" +
+	"# The docker group is for the container list (--docker). It is root-equivalent.\n" +
+	"[Service]\nSupplementaryGroups=docker\n"
+
+// lingerNote: a user service starts at login. Lingering starts it at boot.
+func lingerNote() {
+	u, err := user.Current()
+	if err != nil {
+		return
+	}
+	if _, err := os.Stat("/var/lib/systemd/linger/" + u.Username); err != nil {
+		fmt.Printf("Note: this user service starts when %[1]s logs in, and stops after the last logout.\n"+
+			"To run it from boot without a login, turn on lingering (needs root once): sudo loginctl enable-linger %[1]s\n", u.Username)
+	}
 }
 
 func parseArgs(args []string) (map[string]string, error) {
@@ -114,9 +347,12 @@ func parseArgs(args []string) (map[string]string, error) {
 	f.Usage = func() {
 		fmt.Fprint(f.Output(), `Usage: sudo hpc setup [options] [SERVER_URL]
 
-Configures the hyperplane-client service that the package installed. It does
-not install the service. It writes settings to `+envFile+`, sets up
-Docker access, enables and (re)starts the service, and shows the pairing code.
+Configures the hyperplane-client service. It does not install the service.
+As root, it configures the system service that the package installed, with
+settings in `+system.env+`.
+As a user, it configures that user's service that install.sh installed,
+with settings in ~/.config/hyperplane-client/env.
+It enables and (re)starts the service, and shows the pairing code.
 Run it again to change settings. It keeps the settings you do not give and
 the existing pairing. An empty value (--client-id "") removes a setting.
 
@@ -129,7 +365,8 @@ Options:
 	f.String("server-url", "", "same as SERVER_URL")
 	f.String("client-id", "", "name of this machine (default: hostname)")
 	f.String("heartbeat-interval", "", "how often hpc checks in, e.g. 30s")
-	f.String("docker-socket", "", "Docker socket (default: /var/run/docker.sock)")
+	f.Bool("docker", false, "also send the container list, and give the service Docker access (--docker=false turns it off)")
+	f.String("docker-socket", "", "Docker socket, with --docker (default: "+rootfulSocket+", or your rootless socket for a user install)")
 	f.String("ssl-cert-file", "", "CA certificate for a private or self-signed CA")
 	f.Bool("insecure", false, "skip TLS certificate checks (testing only, use --ssl-cert-file instead)")
 
@@ -150,6 +387,9 @@ Options:
 
 	changes := map[string]string{}
 	f.Visit(func(fl *flag.Flag) { changes[keys[fl.Name]] = fl.Value.String() })
+	if changes[dockerKey] == "false" {
+		changes[dockerKey] = "" // off is the default, so the line goes
+	}
 	if url != "" {
 		changes["HYPERPLANE_SERVER_URL"] = url
 	}
@@ -175,10 +415,10 @@ func normalizeURL(u string) string {
 
 // checkLines rejects lines that systemd would read differently from setup:
 // a trailing backslash joins the next line, even in a comment.
-func checkLines(lines []string) error {
+func checkLines(path string, lines []string) error {
 	for i, l := range lines {
 		if strings.HasSuffix(l, `\`) {
-			return fmt.Errorf("%s line %d ends with a backslash, which joins it with the next line. Remove it", envFile, i+1)
+			return fmt.Errorf("%s line %d ends with a backslash, which joins it with the next line. Remove it", path, i+1)
 		}
 	}
 	return nil
@@ -224,8 +464,10 @@ func validate(env map[string]string) error {
 			return fmt.Errorf("ssl-cert-file: %s has no PEM certificate", v)
 		}
 	}
-	if v := env["HYPERPLANE_INSECURE"]; v != "" && v != "true" && v != "false" {
-		return fmt.Errorf("HYPERPLANE_INSECURE must be true or false: %q", v)
+	for _, k := range []string{"HYPERPLANE_INSECURE", dockerKey} {
+		if v := env[k]; v != "" && v != "true" && v != "false" {
+			return fmt.Errorf("%s must be true or false: %q", k, v)
+		}
 	}
 	return nil
 }
@@ -270,7 +512,7 @@ func merge(lines []string, changes map[string]string) []string {
 // orderedKeys keeps new lines in the order of the options, not map order.
 func orderedKeys(m map[string]string) []string {
 	var ks []string
-	for _, name := range []string{"server-url", "client-id", "heartbeat-interval", "docker-socket", "ssl-cert-file", "insecure"} {
+	for _, name := range []string{"server-url", "client-id", "heartbeat-interval", "docker", "docker-socket", "ssl-cert-file", "insecure"} {
 		if _, ok := m[keys[name]]; ok {
 			ks = append(ks, keys[name])
 		}
@@ -286,63 +528,6 @@ func parseEnv(lines []string) map[string]string {
 		}
 	}
 	return env
-}
-
-var rootlessSocket = regexp.MustCompile(`^/run/user/([0-9]+)/`)
-
-// overrideFor returns the systemd override for this socket: the docker
-// group for a rootful socket, or the socket's user for a rootless one.
-func overrideFor(socket string) (string, error) {
-	m := rootlessSocket.FindStringSubmatch(socket)
-	if m == nil {
-		if exec.Command("getent", "group", "docker").Run() != nil {
-			return "", nil // no Docker on this machine: systemd refuses a group that does not exist
-		}
-		return "# Written by hpc setup. Run hpc setup again instead of editing this file.\n" +
-			"# The docker group is for the container list. It is root-equivalent.\n" +
-			"[Service]\nSupplementaryGroups=docker\n", nil
-	}
-	uid := m[1]
-	out, err := exec.Command("id", "-nu", uid).Output()
-	name := strings.TrimSpace(string(out))
-	if err != nil || name == "" || uid == "0" {
-		return "", fmt.Errorf("%s: uid %s is not a regular user on this machine", socket, uid)
-	}
-	if fi, err := os.Stat(socket); err == nil {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok && fmt.Sprint(st.Uid) != uid {
-			return "", fmt.Errorf("%s is not owned by %s (uid %s)", socket, name, uid)
-		}
-	}
-	// The user's own groups always apply. The docker group would give hpc rootful Docker too.
-	groups, _ := exec.Command("id", "-nG", name).Output()
-	for _, g := range strings.Fields(string(groups)) {
-		if g == "docker" {
-			return "", fmt.Errorf("%s is in the docker group, so running hpc as %s would also give it rootful Docker.\n"+
-				"Remove %s from that group, or use the rootful socket instead", name, name, name)
-		}
-	}
-	// Without lingering, /run/user/<uid> exists only while the user is logged in.
-	if _, err := os.Stat("/var/lib/systemd/linger/" + name); err != nil {
-		return "", fmt.Errorf("rootless Docker needs lingering for %s, so its runtime directory exists from boot.\n"+
-			"Run: loginctl enable-linger %s   (then run hpc setup again)", name, name)
-	}
-	if _, err := os.Stat(socket); err != nil {
-		fmt.Printf("Note: %s does not exist yet. hpc sends no container list until rootless Docker is running.\n", socket)
-	}
-	fmt.Printf("Rootless Docker: hpc runs as %s (groups: %s)\n", name, strings.TrimSpace(string(groups)))
-	return fmt.Sprintf(`# Written by hpc setup for the rootless Docker socket %s
-# Run hpc setup again instead of editing this file.
-# user@ (started at boot by lingering) creates /run/user/%s first.
-[Unit]
-Wants=user@%s.service
-After=user@%s.service
-[Service]
-DynamicUser=no
-User=%s
-SupplementaryGroups=
-ProtectHome=tmpfs
-BindPaths=/run/user/%s
-`, socket, uid, uid, uid, name, uid), nil
 }
 
 func writeOverride(text string) error {
@@ -438,27 +623,18 @@ func removeOld(files []string) error {
 	return nil
 }
 
-// placeState moves the state directory (and the token in it) to where the
-// service expects it: /var/lib/private with a link for DynamicUser, else
-// /var/lib. systemd makes this move itself when DynamicUser changes, but
-// SELinux (EL9) denies it, and the service then fails at STATE_DIRECTORY.
-func placeState(dynamic bool) error {
+// placeState moves the state directory (and the token in it) to where
+// DynamicUser expects it, /var/lib/private with a link. A service that ran
+// as a user for rootless Docker (before user installs) has it in /var/lib.
+// systemd makes this move itself, but SELinux (EL9) denies it, and the
+// service then fails at STATE_DIRECTORY.
+func placeState() error {
 	const public, private = "/var/lib/hyperplane-client", "/var/lib/private/hyperplane-client"
 	fi, err := os.Lstat(public)
-	if err != nil {
-		return nil // nothing yet: systemd creates it
-	}
-	isLink := fi.Mode()&fs.ModeSymlink != 0
-	if isLink == dynamic {
-		return nil
+	if err != nil || fi.Mode()&fs.ModeSymlink != 0 {
+		return nil // nothing yet (systemd creates it), or already in place
 	}
 	_ = exec.Command("systemctl", "stop", unit).Run()
-	if !dynamic {
-		if err := os.Remove(public); err != nil {
-			return err
-		}
-		return os.Rename(private, public)
-	}
 	if err := os.MkdirAll("/var/lib/private", 0o700); err != nil {
 		return err
 	}
@@ -486,15 +662,15 @@ var codeRe = regexp.MustCompile(`Enter the code: ([A-Z0-9-]+)`)
 
 // showPairing prints hpc's pairing banner (internal/auth/mothership.go) as
 // is, so the wording lives in one place, and waits until pairing is done.
-func showPairing(since string) error {
-	if _, err := os.Stat(tokenFile); err == nil {
+func showPairing(w where, since string) error {
+	if paired(w.token) {
 		fmt.Println(unit, "restarted, already paired")
 		return nil
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	journal := func() string {
-		out, _ := exec.Command("journalctl", "-u", unit, "--since", since, "-o", "cat").Output()
+		out, _ := w.journal("--since", since).Output()
 		return string(out)
 	}
 	code := ""
@@ -515,18 +691,18 @@ func showPairing(since string) error {
 			}
 			return errors.New("hpc did not start")
 		}
-		fmt.Println("No pairing code yet. Watch for it with: journalctl -u", unit, "-f")
+		fmt.Println("No pairing code yet. Watch for it with:", w.logs(), "-f")
 		return nil
 	}
 	fmt.Println("\n" + lastBanner(journal()))
 	fmt.Println("(Ctrl+C stops waiting. hpc keeps waiting for pairing in the background.)")
 	for {
-		if _, err := os.Stat(tokenFile); err == nil {
+		if paired(w.token) {
 			fmt.Println("Paired.", unit, "is running.")
 			return nil
 		}
 		if sleep(ctx, time.Second) {
-			fmt.Println("\nStopped waiting. hpc still pairs in the background: journalctl -u", unit, "-f")
+			fmt.Println("\nStopped waiting. hpc still pairs in the background:", w.logs(), "-f")
 			return nil
 		}
 		// An expired code makes hpc restart with a new one
@@ -536,6 +712,12 @@ func showPairing(since string) error {
 			fmt.Println("\nThe code expired.\n" + lastBanner(log))
 		}
 	}
+}
+
+// paired: hpc treats an empty token file as no pairing
+func paired(token string) bool {
+	fi, err := os.Stat(token)
+	return err == nil && fi.Size() > 0
 }
 
 // sleep returns true if ctx was canceled first.

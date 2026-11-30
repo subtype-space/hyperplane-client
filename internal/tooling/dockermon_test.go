@@ -2,8 +2,10 @@ package tooling
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -30,11 +32,21 @@ func fakeDocker(t *testing.T, body string) string {
 	return sock
 }
 
-func TestListContainersNoSocket(t *testing.T) {
+// Docker not running yet and no permission are different errors.
+func TestListContainersErrors(t *testing.T) {
 	d := NewDockerMon(config.Config{DockerSocket: filepath.Join(t.TempDir(), "missing.sock")})
-	got, err := d.ListContainers(context.Background())
-	if err != nil || got != nil {
-		t.Fatalf("want nil, nil; got %v, %v", got, err)
+	if _, err := d.ListContainers(context.Background()); !errors.Is(err, ErrDockerDown) {
+		t.Fatalf("missing socket: %v", err)
+	}
+	sock := fakeDocker(t, `[]`)
+	if err := os.Chmod(sock, 0); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		d = NewDockerMon(config.Config{DockerSocket: sock})
+		if _, err := d.ListContainers(context.Background()); !errors.Is(err, ErrDockerDenied) {
+			t.Fatalf("unreadable socket: %v", err)
+		}
 	}
 }
 

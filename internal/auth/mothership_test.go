@@ -71,3 +71,14 @@ func TestTokenSaved(t *testing.T) {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
+
+// An empty token file, for example from a failed copy, is no pairing.
+func TestTokenEmptyFile(t *testing.T) {
+	path := t.TempDir() + "/token"
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Token(config.Config{TokenFile: path, AuthToken: "env"}); err != nil || got != "env" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}

@@ -3,17 +3,14 @@
 # with the arguments given. Run it again to upgrade.
 #   curl -fsSLO https://raw.githubusercontent.com/subtype-space/hyperplane-client/main/install.sh
 #   sudo bash install.sh [--binary] [hpc setup options] https://hyperplane.example.com
-# The .deb (apt) or .rpm (dnf), else the standalone binary and unit. It only
-# automates the manual steps in the README: download, verify, install, hpc setup.
+#   bash install.sh [hpc setup options] https://hyperplane.example.com   (user install)
+# As root: the .deb (apt) or .rpm (dnf), else the standalone binary and unit.
+# As a user: the binary in ~/.local/bin and a user unit, which runs as you.
+# It only automates the manual steps in the README: download, verify, install, hpc setup.
 set -euo pipefail
 
 REPO="subtype-space/hyperplane-client"
 DL="https://github.com/$REPO/releases/download"
-
-if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root: sudo bash install.sh [hpc setup options] SERVER_URL" >&2
-    exit 1
-fi
 
 case "$(uname -m)" in
     x86_64) DEB_ARCH=amd64 RPM_ARCH=x86_64 ;;
@@ -35,7 +32,26 @@ for a in "$@"; do
 done
 
 UNIT=hyperplane-client.service
-if [ -z "$BINARY" ] && command -v apt-get >/dev/null; then
+HPC=/usr/bin/hpc
+if [ "$(id -u)" -ne 0 ]; then
+    # A user install: no root, and nothing outside this user's home
+    HPC="$HOME/.local/bin/hpc"
+    FILES="hpc-linux-$DEB_ARCH hyperplane-client.user.service"
+    echo "Not root, so this is a user install for $(id -un). For the system service, run it with sudo."
+    install_files() {
+        mkdir -p "$HOME/.local/bin"
+        install -m 0755 "$TMP/hpc-linux-$DEB_ARCH" "$HPC.new" && mv "$HPC.new" "$HPC"
+        echo "Installed $HPC"
+        if command -v systemctl >/dev/null; then
+            install -D -m 0644 "$TMP/hyperplane-client.user.service" "$HOME/.config/systemd/user/$UNIT"
+            echo "Installed ~/.config/systemd/user/$UNIT"
+            if ! systemctl --user daemon-reload; then
+                echo "Cannot reach your systemd user instance. Log in as $(id -un) directly (ssh or console), not with su or sudo -u, and run this again." >&2
+                exit 1
+            fi
+        fi
+    }
+elif [ -z "$BINARY" ] && command -v apt-get >/dev/null; then
     FILES="hyperplane-client_${V}_${DEB_ARCH}.deb"
     install_files() { apt-get install -y "$TMP/$FILES"; }
 elif [ -z "$BINARY" ] && command -v dnf >/dev/null; then
@@ -80,8 +96,9 @@ done
 install_files
 
 if ! command -v systemctl >/dev/null; then
-    echo "No systemd here, so there is no service. Run hpc in the foreground: hpc --server-url URL"
+    echo "No systemd here, so there is no service. Run hpc in the foreground: $HPC --server-url URL"
     exit 0
 fi
-# Full path: an old install.sh binary in /usr/local/bin comes first in PATH
-exec /usr/bin/hpc setup ${ARGS[@]+"${ARGS[@]}"}
+# Full path: an old install.sh binary in /usr/local/bin comes first in PATH,
+# and ~/.local/bin may not be in PATH at all
+exec "$HPC" setup ${ARGS[@]+"${ARGS[@]}"}

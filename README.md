@@ -1,214 +1,149 @@
 # hyperplane-client
-Client for hyperplane
+
+hyperplane-client is a read-only monitoring daemon that sends VM metrics back to the hyperplane service. Enabling the Docker integration will let hyperplane examine container logs. While utilizing qemu-guest-agent works, Proxmox-backed VMs may report RAM utilization discrepancies, showing high RAM utilization when in reality it's just cache while the actual utilization numbers are much lower.
+
+The following is reported by hyperplane-client:
+
+- CPU, memory, disk utilization
+- If enabled, Docker containers and their configuration
+- If enabled, container logs
 
 ## Install
 
-### With the install script
-
-Download the script, read it if you want to, and run it with your hyperplane URL:
+Download the install script, read it if you want to, and run it.
 
 ```
 curl -fsSLO https://raw.githubusercontent.com/subtype-space/hyperplane-client/main/install.sh
-less install.sh
 sudo bash install.sh https://hyperplane.example.com
 ```
 
-The script does the manual steps below for you, with the latest release:
+The script installs the latest release and runs `hpc setup`, which prints a pairing code. Enter the code on the Monitors page in hyperplane. Run the script again to upgrade or to reconfigure the client.
 
-- With `apt-get` it installs the `.deb`, and with `dnf` the `.rpm`. Otherwise, or with `--binary`, it installs the standalone binary and the unit to the same paths as the package. Nothing tracks those two files, so to remove them, delete `/usr/bin/hpc` and `/usr/lib/systemd/system/hyperplane-client.service`.
-- It checks the download against `SHA256SUMS`. If `cosign` is installed, it also verifies the signature (see [Verify a download](#verify-a-download)).
-- It runs `hpc setup` with the options you give, so it takes the same options. Run it again to upgrade. It keeps your settings and the pairing.
+There are two kinds of install.
 
-The script runs as root, so run it from the downloaded file, not piped from `curl` into a shell. Then you run the same file that you can read.
+| | System service | User install |
+| --- | --- | --- |
+| Command | `sudo bash install.sh URL` | `bash install.sh URL` (no sudo) |
+| Installs | the `.deb` (apt) or `.rpm` (dnf), else the binary | the binary, in `~/.local/bin` |
+| Runs as | a temporary user that systemd makes | you, with your permissions |
+| Starts | at boot | at login. For boot, run `sudo loginctl enable-linger $USER` once |
+| Use it for | most machines | rootless Docker, or no root access |
 
-### Manually
+With `sudo`, `--binary` installs the binary and unit instead of a package.
 
-1. **Choose a package.** Use `.deb` on Debian and Ubuntu, and `.rpm` on Fedora, RHEL and Rocky. Use `amd64` / `x86_64` for Intel and AMD machines, and `arm64` / `aarch64` for ARM machines (`uname -m` shows which).
-2. **Download it** from the [latest release](https://github.com/subtype-space/hyperplane-client/releases/latest). Before you install it, [verify the download](#verify-a-download).
-3. **Install it:**
+### Without the script
 
-   ```
-   sudo apt install ./hyperplane-client_0.1.0_amd64.deb      # Debian, Ubuntu
-   sudo dnf install ./hyperplane-client-0.1.0-1.x86_64.rpm   # Fedora, RHEL, Rocky
-   ```
-
-4. **Set it up** with your hyperplane URL:
-
-   ```
-   sudo hpc setup https://hyperplane.example.com
-   ```
-
-   It prints a pairing code. Enter it on the Monitors page in hyperplane.
-
-The package installs `/usr/bin/hpc` and the service `/usr/lib/systemd/system/hyperplane-client.service`. It does not start the client. `hpc setup` does that.
-
-You get no automatic updates, because a downloaded package does not add a package repository. To upgrade, download the newer release and install it in the same way.
-
-### hpc setup
-
-`hpc setup` configures the service that the package installed. It does not install the service. Without the package, it stops and says so.
-
-It writes the settings to `/etc/hyperplane-client/env`, sets up Docker access, enables and starts the service, and prints the pairing code.
-It checks all settings before it changes a file. Run it again to change settings. It keeps the settings you do not give, other lines in the env file, and the existing pairing.
-
-The URL can be a host name only, for example `hyperplane.example.com`. Then `https://` is used. For `localhost`, it uses `http://localhost:3000`.
-Other settings are options, for example:
+Download a package from the [latest release](https://github.com/subtype-space/hyperplane-client/releases/latest), then:
 
 ```
-sudo hpc setup --client-id web-1 --docker-socket /run/user/1000/docker.sock https://hyperplane.example.com
+sudo apt install ./hyperplane-client_*_amd64.deb      # or: sudo dnf install ./hyperplane-client-*.x86_64.rpm
+sudo hpc setup https://hyperplane.example.com
 ```
 
-The options are `--server-url`, `--client-id`, `--heartbeat-interval`, `--docker-socket`, `--ssl-cert-file` and `--insecure`. An empty value (`--client-id ""`) removes a setting. A value cannot contain a line break, a control character, a quote or a backslash. Run `hpc setup -h` to see all options.
+Use `arm64` / `aarch64` on ARM machines.
 
-`hpc setup` runs as root. It only writes the settings and controls the service. The client itself pairs and sends heartbeats as a non-root service.
+### In the foreground
 
-### Status
+The release also has the binary alone (`hpc-linux-amd64`, `hpc-linux-arm64`). It runs as you until you stop it, and nothing restarts it.
 
 ```
-sudo hpc status
+chmod +x hpc-linux-amd64
+nohup ./hpc-linux-amd64 --server-url https://hyperplane.example.com --token-file ~/.hpc-token > ~/hpc.log 2>&1 &
 ```
 
-`hpc status` shows the service's state and restart count, the binary version, the settings, Docker access, whether the client is paired, and the last heartbeat change. It changes nothing. If the service runs an older binary than the installed one, it says so. If the service is not running, it shows the last log lines, which give the reason. Without `sudo`, it cannot read the settings or the token, and it says so.
-
-`hpc` without a command does not show the service. It starts another client in the foreground. An unknown command, for example `hpc stats`, is an error.
-
-### Upgrade and removal
-
-- An upgrade restarts a running client on the new binary. Settings and pairing stay.
-- `apt remove` or `dnf remove` stops and disables the service. Settings and pairing stay, so a later install and `sudo hpc setup` continue with the same pairing.
-- `apt purge` also deletes `/etc/hyperplane-client/env`, the `hpc setup` override and the pairing token.
-
-### Verify a download
-
-Each release has a `SHA256SUMS` file for all its files, and a signature for that file, `SHA256SUMS.sigstore.json`. There are two different checks:
-
-- **Checksum:** this finds a damaged or incomplete download. It does not show who made the file. Anyone who can change the file can also change `SHA256SUMS`.
-
-  ```
-  sha256sum --ignore-missing -c SHA256SUMS
-  ```
-
-- **Signature:** this shows that `SHA256SUMS` comes from this repository's release workflow. Then the checksum shows that your file is the one in that list. You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
-
-  ```
-  VERSION=v0.1.0
-  cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity "https://github.com/subtype-space/hyperplane-client/.github/workflows/release.yml@refs/tags/$VERSION"
-  sha256sum --ignore-missing -c SHA256SUMS
-  ```
-
-How the signature works: no signing key is stored anywhere. For each release, GitHub Actions gets a short-lived Sigstore certificate, and the certificate names this repository, the workflow file and the tag. The workflow signs `SHA256SUMS` with it, and the signature goes into the public Sigstore log. `cosign verify-blob` checks the certificate, the log entry and the identity in the command. You trust GitHub to give that identity only to `release.yml` in this repository. The release workflow runs the same check before it publishes.
-
-A package runs its install scripts as root, as all packages do. Verification shows where a package comes from. It does not make the package safe to run.
+The pairing code is in `~/hpc.log`.
 
 ### From source
 
-You need Go 1.25 or later, `make` and `git`. The first `make packages` also downloads the package tool [nFPM](https://nfpm.goreleaser.com) and a newer Go toolchain if nFPM needs one, so it needs network access.
+You need Go 1.25 or later, `make` and `git`.
 
 ```
 git clone https://github.com/subtype-space/hyperplane-client.git
 cd hyperplane-client
-make packages
+make packages    # dist/: the same files as a release
 ```
 
-`dist/` then has the same files as a release, for this checkout. You can build on another machine, for example a Mac, and copy the package to the Linux machine. Then install it and set it up as in [Install](#install), for example:
+## Docker
+
+Docker access is off by default. To turn it on, add `--docker` to `install.sh` or `hpc setup`. To turn it off, use `--docker=false`.
+
+- **System service:** `--docker` gives the service the `docker` group, for `/var/run/docker.sock`. That group can control Docker, which is the same as root on the machine. `hpc setup` sets up only that standard socket. The service cannot see home directories, so for another socket, give it access yourself in another file in `hyperplane-client.service.d/`.
+- **User install:** `hpc` uses your own permissions. `hpc setup` does not add or remove groups. The socket is your rootless one, `/run/user/<uid>/docker.sock`. If you are in the `docker` group, you can use `--docker-socket /var/run/docker.sock` instead.
+
+`hpc setup` checks the socket:
+
+- If you cannot open it, setup stops and says why.
+- If Docker is not running yet, setup continues. `hpc` sends host metrics, and adds containers when Docker starts.
+
+If you install Docker after you set up the system service, run `sudo hpc setup` again.
+
+## Options
+
+`hpc setup` saves options in the settings file. Options you do not give keep their values. An empty value (`--client-id ""`) removes a setting.
+
+| Option | Default | |
+| --- | --- | --- |
+| `SERVER_URL` | | The hyperplane URL. Without `https://`, it is added. |
+| `--client-id` | host name | The name of this machine in hyperplane. |
+| `--heartbeat-interval` | `30s` | How often `hpc` sends a heartbeat. |
+| `--docker` | off | Send the container list. |
+| `--docker-socket` | see [Docker](#docker) | The Docker socket. |
+| `--ssl-cert-file` | system CAs | A CA certificate to trust, for a private CA. |
+| `--insecure` | off | Do not check the certificate. For testing only. |
+
+In the foreground, the same options work with `hpc`, also as environment variables (`HYPERPLANE_SERVER_URL`, `HYPERPLANE_DOCKER=true` and so on, see `hpc -h`). Use `SSL_CERT_FILE` instead of `--ssl-cert-file`, and `--token-file` to choose where the token is saved.
+
+## Files
+
+| | System service | User install |
+| --- | --- | --- |
+| Binary | `/usr/bin/hpc` | `~/.local/bin/hpc` |
+| Service | `/usr/lib/systemd/system/hyperplane-client.service` | `~/.config/systemd/user/hyperplane-client.service` |
+| Settings | `/etc/hyperplane-client/env` | `~/.config/hyperplane-client/env` |
+| Token | `/var/lib/hyperplane-client/token` | `~/.local/state/hyperplane-client/token` |
+| Docker access | `/etc/systemd/system/hyperplane-client.service.d/setup.conf` | none |
+
+`hpc setup` writes the settings file and `setup.conf`. You can add your own lines to the settings file. Do not edit `setup.conf` or the service file. Put your own service changes in another file in `hyperplane-client.service.d/`.
+
+The system service can write only to its token directory due to sandboxing. That is why it has no `--token-file`.
+
+## Status and logs
 
 ```
-sudo apt install ./dist/hyperplane-client_0.0.0~*_amd64.deb
-sudo hpc setup https://hyperplane.example.com
+hpc status     # with sudo for the system service
 ```
 
-The version comes from the latest git tag. With no tag, it is `0.0.0~<commit>`.
+It shows whether the service runs, its settings, Docker access, pairing and the last heartbeat change.
 
-### Standalone binary
-
-Each release also has the binary alone (`hpc-linux-amd64`, `hpc-linux-arm64`) and the unit (`hyperplane-client.service`). `make linux` builds the binaries in `bin/`. On a machine with systemd but no `apt-get` or `dnf`, the [install script](#with-the-install-script) installs both and runs `hpc setup`.
-
-To run the binary without a service, for example to test it:
-
-```
-chmod +x hpc-linux-amd64
-./hpc-linux-amd64 --server-url https://hyperplane.example.com
-```
-
-Limits of the binary alone:
-
-- It runs in the foreground, as your user, until you stop it. Nothing starts it again at boot or after a crash.
-- `hpc setup` does not work with it, because there is no service. Give settings as options (`--help` shows them) or as environment variables.
-- It saves its token to `./token`. Use `--token-file` to change that.
-- It sends the container list only if your user can read the Docker socket.
-- Nothing upgrades or removes it.
-
-### Move from the old install.sh
-
-Before v0.1.0, `install.sh` installed `/usr/local/bin/hpc` and `/etc/systemd/system/hyperplane-client.service`, which come before the package's binary and unit. To move to the package, run the [install script](#with-the-install-script) again with no options. Or install the package by hand, then run:
-
-```
-sudo /usr/bin/hpc setup
-```
-
-Use the full path, because `/usr/local/bin/hpc` comes first in `PATH`. The install script does this for you. `hpc setup` removes the old unit, binary and `rootless-docker.conf` override only if they are exactly as `install.sh` wrote them. The env file and the pairing token stay.
-
-If you changed one of those files, `hpc setup` stops before it changes anything and tells you what to do: move your changes into an override (`sudo systemctl edit hyperplane-client`), remove the old file, and run `hpc setup` again.
+Logs are in the journal: `journalctl -u hyperplane-client`, or `journalctl --user -u hyperplane-client` for a user install.
 
 ## Pairing
 
-On first start the client prints a code. Enter it on the Monitors page in hyperplane.
-The client saves its token to `$STATE_DIRECTORY/token` (`/var/lib/hyperplane-client/token` under systemd).
-hyperplane replaces the token once a day. If an old token is used again, hyperplane revokes the client.
-To pair again, delete the token file and restart the client.
+hyperplane replaces the token once a day. If an old token is used again, hyperplane revokes the client. To pair again, delete the token file and restart the service.
 
 ## HTTPS
 
-`HYPERPLANE_SERVER_URL` must use `https://`. Plain `http://` is only allowed for `localhost`.
+The URL must use `https://`, except for `localhost`. For a self-signed certificate or a private CA, copy the CA certificate to the machine and run `sudo hpc setup --ssl-cert-file /etc/hyperplane-client/ca.pem`. The service must be able to read the file, so do not put it in a home directory.
 
-If hyperplane uses a self-signed certificate or a private CA, copy the CA certificate to the machine and run:
+## Verify a download
 
-```
-sudo hpc setup --ssl-cert-file /etc/hyperplane-client/ca.pem
-```
-
-The client then trusts only that CA. The client does not run as root, so the file and its parent directories must be accessible to the service. For a file that holds only the certificate, `chmod 644` is one way to do that. A file in a home directory will not work, because the service cannot see home directories. If the client cannot read the file, it stops and says so.
-
-For testing only, `--insecure` (or `HYPERPLANE_INSECURE=true` in the env file) skips the certificate check. Then anyone between the client and hyperplane can read the token.
-
-## Docker containers
-
-If the machine has a Docker socket, each heartbeat also sends the container list (`GET /containers/json?all=true`). hyperplane shows it on the Containers page.
-The client only reads from the socket. It sends only the Compose project and service labels, and at most 150 containers.
-The default socket is `/var/run/docker.sock`. To use a different socket, run:
+Each release has `SHA256SUMS` and its signature, `SHA256SUMS.sigstore.json`. The install script checks the checksum, and the signature if `cosign` is installed.
 
 ```
-sudo hpc setup --docker-socket /run/user/1000/docker.sock
+sha256sum --ignore-missing -c SHA256SUMS
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/subtype-space/hyperplane-client/.github/workflows/release.yml@refs/tags/v0.2.0"
 ```
 
-If the socket does not exist or cannot be read, the client sends no container list, and hyperplane does not show the machine as a Docker host. CPU, memory and disk are reported either way.
+The checksum finds a damaged download. The signature shows that `SHA256SUMS` comes from this repository's release workflow.
 
-## Privileges
+## Upgrade and removal
 
-The client does not run as root. systemd starts it as a throwaway user (`DynamicUser=yes`), and no account is created. The pairing token is in `/var/lib/hyperplane-client/token`, which systemd keeps readable by that user.
-
-The client only sends. It does not listen on a port, and hyperplane cannot send it commands.
-
-To read the container list, `hpc setup` puts the client in the `docker` group, in `/etc/systemd/system/hyperplane-client.service.d/setup.conf`. If the machine has no `docker` group, there is no override and the client sends no container list. That group can control Docker, which is the same as root on the machine. The client only reads, but that limit is in its code, not in Docker. A compromised client could still control Docker.
-
-### Rootless Docker
-
-A rootless socket (`/run/user/<uid>/docker.sock`) can only be opened by its user. `hpc setup` then runs the client as that user instead:
-
-- with no extra groups from the unit (the user's own groups still apply)
-- with `/home`, `/root` and `/run/user` hidden, except that user's runtime directory `/run/user/<uid>`
-
-`hpc setup` stops if that user is in the `docker` group, because the client would then also have the rootful socket. It also stops unless lingering is on for that user (`loginctl enable-linger <user>`). Lingering starts the user's systemd instance at boot, which creates `/run/user/<uid>`, and the client starts after it. The client then picks up the socket whenever rootless Docker starts.
-
-The client can then control that user's containers, and can read and write what that user can outside the hidden directories. The settings are in `/etc/systemd/system/hyperplane-client.service.d/setup.conf`. `hpc setup` writes that file again each time it runs, so do not edit it. Put your own changes in another file in that directory.
-
-## Logs
-
-The client logs to the systemd journal (`journalctl -u hyperplane-client`). It logs at startup, during pairing, and when something changes, for example when heartbeats start failing or work again. It does not log each heartbeat, so a running client adds almost nothing to the journal.
-
-journald also caps its own total size (by default 10% of the file system, at most 4 GB). To set a lower cap, set `SystemMaxUse=` in `/etc/systemd/journald.conf`.
+- Upgrade: run the install script again, or install the newer package. A running service restarts on the new binary.
+- `apt remove` / `dnf remove` stops the service. Settings and pairing stay.
+- `apt purge` also deletes the settings, `setup.conf` and the token.
+- User install: `systemctl --user disable --now hyperplane-client`, then delete the files in [Files](#files).
 
 ## License
 

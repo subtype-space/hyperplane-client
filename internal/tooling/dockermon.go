@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"os"
+	"syscall"
 	"time"
 
 	"github.com/subtype-space/hyperplane-client/internal/config"
@@ -64,21 +64,28 @@ func NewDockerMon(cfg config.Config) *DockerMon {
 	}
 }
 
-// ListContainers returns all containers, also stopped ones, from the
-// Docker socket. It returns nil and no error when there is no socket,
-// because then this machine is not a Docker host.
-func (d *DockerMon) ListContainers(ctx context.Context) ([]Container, error) {
-	if _, err := os.Stat(d.cfg.DockerSocket); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+// ErrDockerDown: no socket, or nothing listens on it. Docker is not running
+// yet, or not installed. ErrDockerDenied: this user cannot open the socket.
+var (
+	ErrDockerDown   = errors.New("docker is not running")
+	ErrDockerDenied = errors.New("permission denied")
+)
 
+// ListContainers returns all containers, also stopped ones, from the
+// Docker socket.
+func (d *DockerMon) ListContainers(ctx context.Context) ([]Container, error) {
 	// The host part is ignored. The transport always dials the socket.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/containers/json?all=true", nil)
 	if err != nil {
 		return nil, err
 	}
 	res, err := d.http.Do(req)
-	if err != nil {
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ECONNREFUSED):
+		return nil, fmt.Errorf("%w: nothing at %s", ErrDockerDown, d.cfg.DockerSocket)
+	case errors.Is(err, fs.ErrPermission):
+		return nil, fmt.Errorf("%w on %s", ErrDockerDenied, d.cfg.DockerSocket)
+	case err != nil:
 		return nil, fmt.Errorf("docker socket %s: %w", d.cfg.DockerSocket, err)
 	}
 	defer res.Body.Close()

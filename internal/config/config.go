@@ -30,8 +30,10 @@ type Config struct {
 	// HeartbeatInterval controls how often hpc checks in.
 	HeartbeatInterval time.Duration
 
-	// DockerSocket is the Docker API socket. The container list in each
-	// heartbeat comes from it. If it does not exist, no list is sent.
+	// Docker turns on the container list. Off by default.
+	Docker bool
+
+	// DockerSocket is the Docker API socket the container list comes from.
 	DockerSocket string
 
 	// Version of hpc that is being ran, so the hyperplane control plane can know
@@ -55,8 +57,10 @@ func Load() Config {
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", getEnvDuration("HYPERPLANE_HEARTBEAT_INTERVAL", 30*time.Second),
 		"how often hpc checks in with the control plane (env HYPERPLANE_HEARTBEAT_INTERVAL)")
 
+	flag.BoolVar(&cfg.Docker, "docker", os.Getenv("HYPERPLANE_DOCKER") == "true",
+		"also send the Docker container list (env HYPERPLANE_DOCKER=true)")
 	flag.StringVar(&cfg.DockerSocket, "docker-socket", getEnv("HYPERPLANE_DOCKER_SOCKET", "/var/run/docker.sock"),
-		"Docker API socket for the container list (env HYPERPLANE_DOCKER_SOCKET)")
+		"Docker API socket for the container list, with --docker (env HYPERPLANE_DOCKER_SOCKET)")
 
 	insecure := flag.Bool("insecure", os.Getenv("HYPERPLANE_INSECURE") == "true",
 		"skip TLS certificate checks, for testing only, like curl -k (env HYPERPLANE_INSECURE=true)")

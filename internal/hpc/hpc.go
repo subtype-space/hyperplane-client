@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -86,8 +87,10 @@ func (c *Client) beat(ctx context.Context) {
 func (c *Client) heartbeat(ctx context.Context) error {
 	health := tooling.GetHealth()
 	payload := heartbeatBody{HealthResponse: health}
-	if containers := c.listContainers(ctx); containers != nil {
-		payload.Containers = &containers
+	if c.cfg.Docker {
+		if containers := c.listContainers(ctx); containers != nil {
+			payload.Containers = &containers
+		}
 	}
 
 	body, err := json.Marshal(payload)
@@ -130,13 +133,20 @@ func (c *Client) heartbeat(ctx context.Context) error {
 	return nil
 }
 
-// listContainers returns nil if this machine has no Docker socket, or if
-// the socket cannot be read. The heartbeat is still sent without the list.
+// listContainers returns nil if the socket cannot be read. The heartbeat
+// is still sent, with host metrics only.
 func (c *Client) listContainers(ctx context.Context) []tooling.Container {
 	containers, err := c.docker.ListContainers(ctx)
 	if err != nil {
 		if msg := err.Error(); msg != c.lastDockerErr {
-			slog.Warn("cannot list docker containers", "error", err)
+			switch {
+			case errors.Is(err, tooling.ErrDockerDown):
+				slog.Info("docker not running, sending host metrics only", "error", err)
+			case errors.Is(err, tooling.ErrDockerDenied):
+				slog.Warn("cannot list docker containers: this user cannot open the socket. Run hpc setup --docker again, or see the README", "error", err)
+			default:
+				slog.Warn("cannot list docker containers", "error", err)
+			}
 			c.lastDockerErr = msg
 		}
 		return nil

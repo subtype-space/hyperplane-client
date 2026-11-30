@@ -78,13 +78,14 @@ func main() {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Usage: hpc [options]
-       sudo hpc setup [options] SERVER_URL   (configure the packaged service, see hpc setup -h)
-       hpc status                            (the service's state, settings and last heartbeat; sudo shows all)
+       sudo hpc setup [options] SERVER_URL   (configure the system service, see hpc setup -h)
+       hpc setup [options] SERVER_URL        (as a user: configure your user service)
+       hpc status                            (the service's state, settings and last heartbeat)
 
 Without a command, hpc runs a client in the foreground. The service runs the same way under systemd.
 
 hyperplane-client (hpc) reports this machine to the hyperplane control plane. Every heartbeat it sends
-CPU, memory and disk usage, and the Docker container list if a Docker socket is readable.
+CPU, memory and disk usage, and with --docker the Docker container list.
 
 hpc only sends. It does not listen on a port, and the control plane cannot send it commands.
 
