@@ -8,7 +8,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -35,6 +37,7 @@ const (
 	oldUnit   = "/etc/systemd/system/hyperplane-client.service"
 	dockerKey = "HYPERPLANE_DOCKER"
 	socketKey = "HYPERPLANE_DOCKER_SOCKET"
+	joinKey   = "HYPERPLANE_JOIN"
 	// The packages default socket, and the group that can open it
 	rootfulSocket = "/var/run/docker.sock"
 )
@@ -171,6 +174,13 @@ func Run(args []string) error {
 		if err := placeState(); err != nil {
 			return err
 		}
+	}
+	// A join string pairs this machine again, so the old token must not win over it.
+	if changes[joinKey] != "" && paired(w.token) {
+		if err := os.Remove(w.token); err != nil {
+			return err
+		}
+		fmt.Println("Removed the old token. The join string pairs this machine again.")
 	}
 
 	started := time.Now().Format("2006-01-02 15:04:05")
@@ -357,6 +367,8 @@ Run it again to change settings. It keeps the settings you do not give and
 the existing pairing. An empty value (--client-id "") removes a setting.
 
 SERVER_URL is your hyperplane URL. Without a protocol, https:// is used.
+It can also be a join string (hpj1...) from the Monitors page in hyperplane:
+that sets the URL and the client id, and pairs without a code.
 
 Options:
 `)
@@ -390,8 +402,17 @@ Options:
 	if changes[dockerKey] == "false" {
 		changes[dockerKey] = "" // off is the default, so the line goes
 	}
-	if url != "" {
+	if strings.HasPrefix(url, "hpj1.") {
+		join, err := decodeJoin(url)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range join {
+			changes[k] = v
+		}
+	} else if url != "" {
 		changes["HYPERPLANE_SERVER_URL"] = url
+		changes[joinKey] = "" // a used or stale join code must not stop pairing with a code
 	}
 	if u, ok := changes["HYPERPLANE_SERVER_URL"]; ok && u != "" {
 		changes["HYPERPLANE_SERVER_URL"] = normalizeURL(u)
@@ -658,13 +679,33 @@ func writeFile(path, text string, mode os.FileMode) error {
 	return os.Rename(path+".new", path)
 }
 
+var clientCodeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+// decodeJoin reads a join string from the Monitors page: "hpj1." and base64url JSON.
+// The URL and client id are checked by validate, like any other setting.
+func decodeJoin(s string) (map[string]string, error) {
+	var j struct {
+		URL        string `json:"url"`
+		ClientID   string `json:"client_id"`
+		ClientCode string `json:"client_code"`
+	}
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(s, "hpj1."))
+	if err == nil {
+		err = json.Unmarshal(b, &j)
+	}
+	if err != nil || j.URL == "" || j.ClientID == "" || !clientCodeRe.MatchString(j.ClientCode) {
+		return nil, errors.New("the join string is damaged. Copy it again from the Monitors page in hyperplane")
+	}
+	return map[string]string{"HYPERPLANE_SERVER_URL": j.URL, "HYPERPLANE_CLIENT_ID": j.ClientID, joinKey: j.ClientCode}, nil
+}
+
 var codeRe = regexp.MustCompile(`Enter the code: ([A-Z0-9-]+)`)
 
 // showPairing prints hpc's pairing banner (internal/auth/mothership.go) as
 // is, so the wording lives in one place, and waits until pairing is done.
 func showPairing(w where, since string) error {
 	if paired(w.token) {
-		fmt.Println(unit, "restarted, already paired")
+		fmt.Println(unit, "restarted, paired")
 		return nil
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -677,6 +718,11 @@ func showPairing(w where, since string) error {
 	fmt.Println("Waiting for a pairing code (up to 20 seconds)...")
 	for i := 0; i < 20 && code == ""; i++ {
 		if sleep(ctx, time.Second) {
+			return nil
+		}
+		// A join string pairs without a code.
+		if paired(w.token) {
+			fmt.Println("Paired.", unit, "is running.")
 			return nil
 		}
 		code = lastCode(journal())

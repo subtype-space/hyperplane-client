@@ -1,6 +1,8 @@
 package setup
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -24,7 +26,7 @@ func TestMergeKeepsOtherLines(t *testing.T) {
 
 func TestParseArgsURLAnywhere(t *testing.T) {
 	c, err := parseArgs([]string{"hp.example.com", "--client-id", "web-1"})
-	if err != nil || c["HYPERPLANE_SERVER_URL"] != "https://hp.example.com" || c["HYPERPLANE_CLIENT_ID"] != "web-1" || len(c) != 2 {
+	if err != nil || c["HYPERPLANE_SERVER_URL"] != "https://hp.example.com" || c["HYPERPLANE_CLIENT_ID"] != "web-1" || len(c) != 3 {
 		t.Fatalf("%v %v", c, err)
 	}
 	if _, err := parseArgs([]string{"a", "b"}); err == nil {
@@ -207,5 +209,24 @@ func TestCurrentRun(t *testing.T) {
 	}
 	if currentRun("no start line\n") != "no start line\n" {
 		t.Error("a log without a start line must stay whole")
+	}
+}
+
+func TestParseArgsJoin(t *testing.T) {
+	code := strings.Repeat("a", 43)
+	raw, _ := json.Marshal(map[string]string{"url": "https://hp.lan", "client_id": "nas01", "client_code": code})
+	join := "hpj1." + base64.RawURLEncoding.EncodeToString(raw)
+
+	// The join string's name wins over --client-id: hyperplane chose it.
+	c, err := parseArgs([]string{"--client-id", "other", join})
+	if err != nil || c["HYPERPLANE_SERVER_URL"] != "https://hp.lan" || c["HYPERPLANE_CLIENT_ID"] != "nas01" || c[joinKey] != code {
+		t.Fatalf("%v %v", c, err)
+	}
+	if _, err := parseArgs([]string{join[:len(join)-4]}); err == nil {
+		t.Fatal("damaged join string accepted")
+	}
+	// A plain URL clears an old join code.
+	if c, _ := parseArgs([]string{"https://hp.lan"}); func() bool { v, ok := c[joinKey]; return !ok || v != "" }() {
+		t.Fatalf("join code kept: %v", c)
 	}
 }

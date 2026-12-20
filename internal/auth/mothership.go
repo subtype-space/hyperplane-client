@@ -27,8 +27,9 @@ type ClientAuthResponse struct {
 }
 
 type TokenResponse struct {
-	AccessToken string `json:"access_token"`
-	Error       string `json:"error"`
+	AccessToken      string `json:"access_token"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
 }
 
 var errPending = errors.New("authorization_pending")
@@ -52,6 +53,16 @@ func Token(cfg config.Config) (string, error) {
 	if cfg.AuthToken != "" {
 		return cfg.AuthToken, nil
 	}
+	// The admin already approved a join string, so one poll gets the token.
+	// If that fails, stop: never fall back to a pairing code nobody asked for.
+	if cfg.JoinCode != "" {
+		token, err := pollServerForToken(cfg.ServerURL, cfg.JoinCode)
+		if err != nil {
+			return "", fmt.Errorf("join string: %w. Make a new one on the Monitors page and run hpc setup with it", err)
+		}
+		fmt.Println("Paired with the join string")
+		return token, SaveConfiguration(cfg.TokenFile, token)
+	}
 	return pairInstance(cfg)
 }
 
@@ -74,6 +85,8 @@ func pollServerForToken(serverURL, clientCode string) (string, error) {
 		return res.AccessToken, nil
 	case res.Error == "authorization_pending":
 		return "", errPending
+	case res.ErrorDescription != "":
+		return "", errors.New(res.ErrorDescription)
 	default:
 		return "", fmt.Errorf("pairing failed: %s", res.Error)
 	}

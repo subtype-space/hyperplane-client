@@ -27,6 +27,10 @@ type Config struct {
 	// TokenFile is where the token from pairing is saved.
 	TokenFile string
 
+	// JoinCode is the client_code from a join string (hpc setup hpj1...),
+	// redeemed for a token when there is no saved token yet.
+	JoinCode string
+
 	// HeartbeatInterval controls how often hpc checks in.
 	HeartbeatInterval time.Duration
 
@@ -52,6 +56,7 @@ func Load() Config {
 		"identifier for this machine (env HYPERPLANE_CLIENT_ID, defaults to hostname)")
 	flag.StringVar(&cfg.AuthToken, "auth-token", os.Getenv("HYPERPLANE_AUTH_TOKEN"),
 		"token to start with when there is no saved token file (env HYPERPLANE_AUTH_TOKEN)")
+	cfg.JoinCode = os.Getenv("HYPERPLANE_JOIN")
 	flag.StringVar(&cfg.TokenFile, "token-file", getEnv("HYPERPLANE_TOKEN_FILE", getEnv("STATE_DIRECTORY", ".")+"/token"),
 		"where the paired token is saved (env HYPERPLANE_TOKEN_FILE)")
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", getEnvDuration("HYPERPLANE_HEARTBEAT_INTERVAL", 30*time.Second),

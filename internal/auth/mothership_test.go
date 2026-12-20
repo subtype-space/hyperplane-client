@@ -82,3 +82,33 @@ func TestTokenEmptyFile(t *testing.T) {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
+
+// A join string gets its token in one poll, and a failed one never falls back to a pairing code.
+func TestJoin(t *testing.T) {
+	used := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/hyperplane-clients/device/token" {
+			t.Errorf("contacted %s", r.URL.Path)
+			return
+		}
+		var in map[string]string
+		json.NewDecoder(r.Body).Decode(&in)
+		if in["client_code"] != "jc" || used {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(TokenResponse{Error: "expired_token", ErrorDescription: "used"})
+			return
+		}
+		used = true
+		json.NewEncoder(w).Encode(TokenResponse{AccessToken: "tok"})
+	}))
+	defer srv.Close()
+
+	file := t.TempDir() + "/token"
+	token, err := Token(config.Config{ServerURL: srv.URL, TokenFile: file, JoinCode: "jc"})
+	if b, _ := os.ReadFile(file); err != nil || token != "tok" || string(b) != "tok" {
+		t.Fatalf("got %q, %v, saved %q", token, err, b)
+	}
+	if _, err := Token(config.Config{ServerURL: srv.URL, TokenFile: t.TempDir() + "/token", JoinCode: "jc"}); err == nil {
+		t.Fatal("a used join string paired")
+	}
+}
