@@ -74,6 +74,7 @@ Docker access is off by default. To turn it on, add `--docker` to `install.sh` o
 
 - If you cannot open it, setup stops and says why.
 - If Docker is not running yet, setup continues. `hpc` sends host metrics, and adds containers when Docker starts.
+- With Docker on, `hpc` also keeps one request open to hyperplane. hyperplane uses it to ask for the recent logs of one container, at most 2,000 lines and 1 MB. This is the only thing hyperplane can ask for. `hpc` still only dials out and does not listen on a port.
 
 If you install Docker after you set up the system service, run `sudo hpc setup` again.
 
@@ -86,7 +87,7 @@ If you install Docker after you set up the system service, run `sudo hpc setup` 
 | `SERVER_URL` | | The hyperplane URL. Without `https://`, it is added. |
 | `--client-id` | host name | The name of this machine in hyperplane. |
 | `--heartbeat-interval` | `30s` | How often `hpc` sends a heartbeat. |
-| `--docker` | off | Send the container list. |
+| `--docker` | off | Send the container list, and answer hyperplane's requests for container logs. |
 | `--docker-socket` | see [Docker](#docker) | The Docker socket. |
 | `--ssl-cert-file` | system CAs | A CA certificate to trust, for a private CA. |
 | `--insecure` | off | Do not check the certificate. For testing only. |

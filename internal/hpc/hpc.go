@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
+	"sync"
 	"time"
 
 	"github.com/subtype-space/hyperplane-client/internal/auth"
@@ -26,6 +29,11 @@ type Client struct {
 	lastDockerErr string
 	lastBeatErr   string
 	beatOK        bool
+	lastPollErr   string
+
+	// The heartbeat rotates the token while the request poll reads it.
+	mu    sync.Mutex
+	token string
 }
 
 // heartbeatBody is the health snapshot plus the container list. A nil
@@ -37,7 +45,7 @@ type heartbeatBody struct {
 
 // New creates a Client from the given config.
 func New(cfg config.Config) *Client {
-	return &Client{cfg: cfg, docker: tooling.NewDockerMon(cfg)}
+	return &Client{cfg: cfg, docker: tooling.NewDockerMon(cfg), token: cfg.AuthToken}
 }
 
 // Run blocks, sending periodic heartbeats until ctx is canceled.
@@ -51,6 +59,10 @@ func (c *Client) Run(ctx context.Context) error {
 
 	ticker := time.NewTicker(c.cfg.HeartbeatInterval)
 	defer ticker.Stop()
+
+	if c.cfg.Docker {
+		go c.serveRequests(ctx)
+	}
 
 	c.beat(ctx)
 	for {
@@ -105,7 +117,7 @@ func (c *Client) heartbeat(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.AuthToken)
+	req.Header.Set("Authorization", "Bearer "+c.authToken())
 
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -129,7 +141,9 @@ func (c *Client) heartbeat(ctx context.Context) error {
 	if err := auth.SaveConfiguration(c.cfg.TokenFile, rotated.Token); err != nil {
 		return fmt.Errorf("saving rotated token: %w", err)
 	}
-	c.cfg.AuthToken = rotated.Token
+	c.mu.Lock()
+	c.token = rotated.Token
+	c.mu.Unlock()
 	return nil
 }
 
@@ -156,4 +170,117 @@ func (c *Client) listContainers(ctx context.Context) []tooling.Container {
 		c.lastDockerErr = ""
 	}
 	return containers
+}
+
+func (c *Client) authToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.token
+}
+
+// logRequest is the only request hyperplane can send: read the logs of one
+// container on this host. hpc still only dials out. It keeps one GET open,
+// and hyperplane answers it when it wants logs.
+type logRequest struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	ContainerID string `json:"containerId"`
+	Tail        int    `json:"tail"`
+}
+
+var requestID = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// serveRequests long-polls hyperplane until ctx is canceled. Runs only with --docker.
+func (c *Client) serveRequests(ctx context.Context) {
+	for ctx.Err() == nil {
+		r, err := c.nextRequest(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if msg := err.Error(); msg != c.lastPollErr {
+				slog.Warn("cannot poll hyperplane for log requests", "error", err)
+				c.lastPollErr = msg
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(c.cfg.HeartbeatInterval):
+			}
+			continue
+		}
+		if c.lastPollErr != "" {
+			slog.Info("polling hyperplane for log requests again")
+			c.lastPollErr = ""
+		}
+		if r != nil {
+			go c.answer(ctx, *r)
+		}
+	}
+}
+
+// nextRequest returns nil when hyperplane had nothing to ask before it let the poll go (204).
+func (c *Client) nextRequest(ctx context.Context) (*logRequest, error) {
+	// hyperplane holds the poll for 25s
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.cfg.ServerURL+"/api/hyperplane-clients/requests", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.authToken())
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusNoContent:
+		return nil, nil
+	case http.StatusOK:
+	default:
+		return nil, fmt.Errorf("control plane returned %s", res.Status)
+	}
+	var r logRequest
+	if err := json.NewDecoder(res.Body).Decode(&r); err != nil {
+		return nil, err
+	}
+	if !requestID.MatchString(r.ID) {
+		return nil, fmt.Errorf("invalid request id %q", r.ID)
+	}
+	return &r, nil
+}
+
+// answer reads the logs and sends them back: text/plain, or JSON {"error"}.
+func (c *Client) answer(ctx context.Context, r logRequest) {
+	var body []byte
+	contentType := "text/plain; charset=utf-8"
+	logs, err := "", fmt.Errorf("unsupported request type %q", r.Type)
+	if r.Type == "logs" {
+		logs, err = c.docker.ContainerLogs(ctx, r.ContainerID, r.Tail)
+	}
+	if err != nil {
+		body, _ = json.Marshal(map[string]string{"error": err.Error()})
+		contentType = "application/json"
+	} else {
+		body = []byte(logs)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.ServerURL+"/api/hyperplane-clients/requests/"+url.PathEscape(r.ID), bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Authorization", "Bearer "+c.authToken())
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		slog.Warn("could not send logs to hyperplane", "error", err)
+		return
+	}
+	res.Body.Close()
+	if res.StatusCode >= 300 {
+		slog.Warn("hyperplane refused logs", "status", res.Status)
+	}
 }

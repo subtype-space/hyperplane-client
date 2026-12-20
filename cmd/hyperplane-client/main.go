@@ -87,7 +87,8 @@ Without a command, hpc runs a client in the foreground. The service runs the sam
 hyperplane-client (hpc) reports this machine to the hyperplane control plane. Every heartbeat it sends
 CPU, memory and disk usage, and with --docker the Docker container list.
 
-hpc only sends. It does not listen on a port, and the control plane cannot send it commands.
+hpc only dials out. It does not listen on a port, and the control plane cannot send it commands.
+With --docker, hyperplane can also ask for the recent logs of a container on this machine.
 
 Options:
 `)

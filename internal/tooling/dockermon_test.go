@@ -2,11 +2,13 @@ package tooling
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/subtype-space/hyperplane-client/internal/config"
@@ -72,5 +74,41 @@ func TestListContainersLabels(t *testing.T) {
 	}
 	if got[0].Ports[0].PublicPort != 8080 {
 		t.Fatalf("ports: %v", got[0].Ports)
+	}
+}
+
+// Framed (non-TTY) logs are demuxed, and an ID that is not hex never reaches the socket.
+func TestContainerLogs(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	sock := filepath.Join(t.TempDir(), "docker.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := func(stream byte, s string) []byte {
+		b := []byte{stream, 0, 0, 0, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(b[4:], uint32(len(s)))
+		return append(b, s...)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/containers/"+id+"/logs" || r.URL.Query().Get("tail") != "5" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(append(frame(1, "out line\n"), frame(2, "err line\n")...))
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+
+	d := NewDockerMon(config.Config{DockerSocket: sock})
+	got, err := d.ContainerLogs(context.Background(), id, 5)
+	if err != nil || got != "out line\nerr line" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if _, err := d.ContainerLogs(context.Background(), "../../images/json", 5); err == nil {
+		t.Fatal("path in container id must be refused")
+	}
+	if _, err := d.ContainerLogs(context.Background(), id, MaxLogTail+1); err == nil {
+		t.Fatal("tail over the cap must be refused")
 	}
 }

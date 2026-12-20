@@ -58,7 +58,7 @@ func Load() Config {
 		"how often hpc checks in with the control plane (env HYPERPLANE_HEARTBEAT_INTERVAL)")
 
 	flag.BoolVar(&cfg.Docker, "docker", os.Getenv("HYPERPLANE_DOCKER") == "true",
-		"also send the Docker container list (env HYPERPLANE_DOCKER=true)")
+		"also send the Docker container list, and let hyperplane read container logs (env HYPERPLANE_DOCKER=true)")
 	flag.StringVar(&cfg.DockerSocket, "docker-socket", getEnv("HYPERPLANE_DOCKER_SOCKET", "/var/run/docker.sock"),
 		"Docker API socket for the container list, with --docker (env HYPERPLANE_DOCKER_SOCKET)")
 
